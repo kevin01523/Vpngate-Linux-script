@@ -249,7 +249,7 @@ probe_ports() {
 
 # Sets DHCP_IP, DHCP_PREFIX and optional DHCP_ROUTER from NetworkManager's lease.
 request_dhcp() {
-    local address
+    local address dhcp_options dhcp_options
 
     if ! command -v "$NMCLI" >/dev/null 2>&1; then
         echo "    NetworkManager (nmcli) is required to request a DHCP lease."
@@ -262,10 +262,10 @@ request_dhcp() {
 
     release_dhcp
     echo "  Requesting an IPv4 lease from the VPN server via NetworkManager..."
-    if ! $NMCLI connection add type ethernet ifname "$VPN_IF" \
+    if ! $NMCLI connection add type tun ifname "$VPN_IF" mode tap \
         con-name "$NM_CONNECTION" connection.autoconnect no \
         ipv4.method auto ipv4.never-default yes ipv6.method disabled >/dev/null; then
-        echo "    Could not create the NetworkManager VPN profile."
+        echo "    Could not create the NetworkManager TAP profile."
         return 1
     fi
 
@@ -277,6 +277,26 @@ request_dhcp() {
 
     address=$($NMCLI -g IP4.ADDRESS device show "$VPN_IF" 2>/dev/null | head -1)
     DHCP_ROUTER=$($NMCLI -g IP4.GATEWAY device show "$VPN_IF" 2>/dev/null | head -1)
+    if [ -z "$DHCP_ROUTER" ] || [ "$DHCP_ROUTER" = "--" ]; then
+        dhcp_options=$($NMCLI -f DHCP4.OPTION device show "$VPN_IF" 2>/dev/null)
+        DHCP_ROUTER=$(awk '
+            {
+                option=$0
+                sub(/^[^:]*:[[:space:]]*/, "", option)
+                separator=index(option, "=")
+                if (!separator) next
+                key=substr(option, 1, separator-1)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
+                if (tolower(key) == "routers" || tolower(key) == "router") {
+                    value=substr(option, separator+1)
+                    sub(/,.*/, "", value)
+                    gsub(/[[:space:]]/, "", value)
+                    print value
+                    exit
+                }
+            }
+        ' <<< "$dhcp_options")
+    fi
     if ! [[ "$address" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$ ]]; then
         echo "    NetworkManager connected but did not report a valid IPv4 lease."
         release_dhcp
@@ -285,7 +305,12 @@ request_dhcp() {
     DHCP_IP=${address%/*}
     DHCP_PREFIX=${address#*/}
     [ "$DHCP_ROUTER" = "--" ] && DHCP_ROUTER=""
-    echo "    DHCP lease: $address${DHCP_ROUTER:+, gateway $DHCP_ROUTER}"
+    echo "    DHCP lease: $address"
+    if [ -n "$DHCP_ROUTER" ]; then
+        echo "    DHCP gateway: $DHCP_ROUTER"
+    else
+        echo "    DHCP did not provide a gateway."
+    fi
 }
 
 # Brings up the session on one TCP port; returns 0 only if frames flow
@@ -391,7 +416,7 @@ find_port() {
 }
 
 connect_server() {
-    local ip=$1 pub="" ok=false i vpn_net route
+    local ip=$1 pub="" ok=false i vpn_net route curl_result last_curl_error=""
 
     detect_lan || return 1
     ip link set "$VPN_IF" up 2>/dev/null
@@ -415,11 +440,13 @@ connect_server() {
         return 1
     fi
     ip route replace "$vpn_net" dev "$VPN_IF" src "$DHCP_IP" table $TABLE || return 1
-    if [ -n "$DHCP_ROUTER" ]; then
-        ip route replace default via "$DHCP_ROUTER" dev "$VPN_IF" table $TABLE || return 1
-    else
-        ip route replace default dev "$VPN_IF" table $TABLE || return 1
+    if [ -z "$DHCP_ROUTER" ]; then
+        echo "  FAIL: No VPN gateway was provided by DHCP."
+        echo "    SoftEther's client NIC does not supply a gateway; the VPN server must advertise one."
+        echo "    Try another VPNGate server or configure a gateway on the VPN server."
+        return 1
     fi
+    ip route replace default via "$DHCP_ROUTER" dev "$VPN_IF" table $TABLE || return 1
     ip rule add from all lookup $TABLE priority 100 2>/dev/null || \
         ip rule show | grep -Eq "^100:.*lookup $TABLE([[:space:]]|$)" || return 1
 
@@ -427,7 +454,12 @@ connect_server() {
     for i in $(seq 1 10); do
         route=$(ip -4 route get 1.1.1.1 2>/dev/null | head -1)
         if [[ "$route" == *"dev $VPN_IF"* ]]; then
-            pub=$(curl -4 -fsS --interface "$VPN_IF" --max-time 5 https://ifconfig.me 2>/dev/null)
+            if curl_result=$(curl -4 -fsS --interface "$VPN_IF" --max-time 5 https://ifconfig.me 2>&1); then
+                pub=$curl_result
+            else
+                last_curl_error=$curl_result
+                pub=""
+            fi
         else
             pub=""
         fi
@@ -439,6 +471,12 @@ connect_server() {
     done
     if [ "$ok" = false ]; then
         echo "  FAIL: Could not verify internet traffic through $VPN_IF."
+        echo "    Route to 1.1.1.1: ${route:-unavailable}"
+        echo "    VPN interface address:"
+        ip -4 addr show dev "$VPN_IF" 2>/dev/null | sed 's/^/      /'
+        if [ -n "$last_curl_error" ]; then
+            echo "    Last HTTPS check error: $last_curl_error"
+        fi
         return 1
     fi
     echo "  VPN public IP: $pub"
