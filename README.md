@@ -1,8 +1,11 @@
-# VPNGate Linux Script
+# VPNGate Linux Scripts
 
-A Bash utility for listing public VPNGate servers and connecting to them with the SoftEther VPN Client on Linux.
+A pair of Bash utilities for listing public VPNGate servers and connecting to them with the SoftEther VPN Client on Linux.
 
-The script downloads the current VPNGate server list, decodes each server's OpenVPN configuration, identifies available TCP endpoints, and creates a routed VPN connection through SoftEther.
+Both scripts fetch the current VPNGate server list, identify available TCP endpoints, connect with SoftEther, and configure policy routing. They differ in how they configure the VPN interface:
+
+- `vpngate-select.sh` is the original version and assigns a fixed VPN address.
+- `vpnselect-nm.sh` is the NetworkManager version. It requests an address from the VPN server via DHCP and is recommended for PikaOS and other NetworkManager systems.
 
 ## Features
 
@@ -29,11 +32,17 @@ The script downloads the current VPNGate server list, decodes each server's Open
   - `base64`
   - `timeout`
 
-Install the common dependencies on Debian or Ubuntu with:
+The NetworkManager variant additionally requires NetworkManager to be running, with `nmcli` available. Install the common dependencies on Debian or Ubuntu with:
 
 ```bash
 sudo apt update
 sudo apt install curl iproute2 iptables iputils-ping coreutils
+```
+
+For `vpnselect-nm.sh`, also install NetworkManager if it is not already present:
+
+```bash
+sudo apt install network-manager
 ```
 
 Install the SoftEther VPN Client separately and ensure that `vpncmd` and `vpnclient` are executable and available in `PATH`.
@@ -43,15 +52,35 @@ Install the SoftEther VPN Client separately and ensure that `vpncmd` and `vpncli
 ```bash
 git clone https://github.com/kevin01523/Vpngate-Linux-script.git
 cd Vpngate-Linux-script
-chmod +x vpngate-select.sh
+chmod +x vpngate-select.sh vpnselect-nm.sh
 ```
 
 ## Usage
 
-Run the interactive server selector:
+### Original version: `vpngate-select.sh`
 
 ```bash
 sudo ./vpngate-select.sh
+```
+
+This version uses the original fixed VPN-interface address setup and does not request a DHCP lease.
+
+### NetworkManager version: `vpnselect-nm.sh`
+
+```bash
+sudo ./vpnselect-nm.sh
+```
+
+This version creates a temporary Ethernet profile for `vpn_vpn`, requests an IPv4 DHCP lease, and keeps the VPN default route out of the main routing table. It removes the profile on disconnect.
+
+Both versions share the same interactive selector and support `status`, `disconnect`, and `restore` commands. For example:
+
+```bash
+# Inspect status
+sudo ./vpnselect-nm.sh status
+
+# Disconnect and clean up routes
+sudo ./vpnselect-nm.sh disconnect
 ```
 
 The server list is paginated and sorted by uptime by default. At the prompt:
@@ -68,37 +97,38 @@ Additional commands:
 
 ```bash
 # Display VPN interface, routing, and internet status
-sudo ./vpngate-select.sh status
+sudo ./vpnselect-nm.sh status
 
 # Disconnect the VPN and remove VPN routing/NAT rules
-sudo ./vpngate-select.sh disconnect
+sudo ./vpnselect-nm.sh disconnect
 
 # Restore the normal network setup (same cleanup behavior as disconnect)
-sudo ./vpngate-select.sh restore
+sudo ./vpnselect-nm.sh restore
 ```
 
 Running the script without a recognized command starts the interactive selector.
 
-## How It Works
+## Connection Setup
 
-1. Starts or restarts the SoftEther VPN client daemon if needed.
-2. Downloads and caches the VPNGate server list.
-3. Selects the first available TCP endpoint from each server configuration.
-4. Lets you sort and choose a server interactively.
-5. Tests server-specific TCP ports, then tries standard SoftEther ports if needed.
-6. Creates or updates the `vpngate` SoftEther account and connects to it.
-7. Assigns `10.10.10.2/24` to the `vpn_vpn` interface.
-8. Adds a routing table and policy rule so relevant traffic is sent through the VPN.
-9. Adds a MASQUERADE rule for traffic leaving the VPN interface.
-10. Checks the public IP and reports the connection status.
+Both versions start or restart the SoftEther client, fetch and sort the server list, test available TCP ports, connect to the selected server, and configure policy routing.
 
-The script can disconnect its own account and remove the following networking state:
+The versions differ at interface setup:
+
+- `vpngate-select.sh` assigns `10.10.10.2/24` manually.
+- `vpnselect-nm.sh` asks NetworkManager for an IPv4 DHCP lease and uses the address and gateway it receives.
+
+The NetworkManager version sets `ipv4.never-default` on its temporary profile so NetworkManager does not replace the host's main default route. The script adds the VPN policy route separately and keeps the VPN server endpoint reachable over the original network.
+
+The NetworkManager version verifies that the route to a public IP uses `vpn_vpn` and fetches an external IP while bound to that interface. The original version instead compares the reported public IP with the selected VPNGate server IP.
+
+The NetworkManager version can disconnect its account and remove the following networking state:
 
 - The `vpngate` SoftEther account session
 - Policy routing rules using priority `100`
 - Routes in routing table `100`
 - The NAT MASQUERADE rule on `vpn_vpn`
 - The address and link state of `vpn_vpn`
+- The temporary `vpngate-softether` NetworkManager connection profile
 
 ## Troubleshooting
 
@@ -134,9 +164,13 @@ rm -f /tmp/vpngate-servers.csv
 
 Some VPNGate servers only expose UDP, do not accept TCP connections, or are temporarily offline. Try another server or refresh the list.
 
+### NetworkManager version cannot obtain a DHCP lease
+
+The selected VPN server must provide DHCP on its VPN hub, and NetworkManager must be running. `vpnselect-nm.sh` creates an Ethernet profile for `vpn_vpn` with automatic connection disabled and no default route; it removes that profile when disconnecting. Try another server if no lease is offered.
+
 ### Public IP verification fails
 
-The script verifies the public IP with `https://ifconfig.me`. If that service is unavailable or returns a different address because of network or DNS behavior, the connection can be cleaned up by the script even if the VPN tunnel itself is established.
+For `vpnselect-nm.sh`, the script checks that the system route uses `vpn_vpn` and requests the public IP through that interface using `https://ifconfig.me`. For `vpngate-select.sh`, it compares the reported public IP to the selected server IP. If the IP service is unavailable or the reported IP differs, the VPN session may still be established, but routed internet connectivity could not be verified by that check.
 
 ## Security and Privacy
 
