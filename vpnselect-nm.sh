@@ -249,7 +249,7 @@ probe_ports() {
 
 # Sets DHCP_IP, DHCP_PREFIX and optional DHCP_ROUTER from NetworkManager's lease.
 request_dhcp() {
-    local address dhcp_options dhcp_options
+    local address dhcp_options
 
     if ! command -v "$NMCLI" >/dev/null 2>&1; then
         echo "    NetworkManager (nmcli) is required to request a DHCP lease."
@@ -374,7 +374,7 @@ try_ports() {
 # Stage 1: TCP ports from the server's config (probed, then tried)
 # Stage 2: standard SoftEther ports not already tried
 find_port() {
-    local ip=$1 ep proto port p
+    local ip=$1 exclude_port=${2:-} ep proto port p
     local tcp_ports=() udp_eps=() tried=() std=() s=()
 
     ovpn_endpoints "$ip"
@@ -382,7 +382,7 @@ find_port() {
         proto=${ep%% *}
         port=${ep##* }
         if [[ $proto == tcp* ]]; then
-            in_list "$port" "${tcp_ports[@]}" || tcp_ports+=("$port")
+            [ "$port" = "$exclude_port" ] || in_list "$port" "${tcp_ports[@]}" || tcp_ports+=("$port")
         else
             udp_eps+=("$ep")
         fi
@@ -402,7 +402,7 @@ find_port() {
     fi
 
     for p in "${STANDARD_PORTS[@]}"; do
-        in_list "$p" "${tried[@]}" || std+=("$p")
+        [ "$p" = "$exclude_port" ] || in_list "$p" "${tried[@]}" || std+=("$p")
     done
     if [ ${#std[@]} -gt 0 ]; then
         echo "  Stage 2: standard SoftEther ports"
@@ -416,13 +416,21 @@ find_port() {
 }
 
 connect_server() {
-    local ip=$1 pub="" ok=false i vpn_net route curl_result last_curl_error=""
+    local ip=$1 preferred_port=${2:-} pub="" ok=false i vpn_net route curl_result last_curl_error=""
 
     detect_lan || return 1
     ip link set "$VPN_IF" up 2>/dev/null
     CONNECTED_PORT=""
 
-    if ! find_port "$ip"; then
+    if [ -n "$preferred_port" ]; then
+        if ! try_ports "$ip" "$preferred_port"; then
+            echo "  Previous port $preferred_port failed; trying other ports on the same server."
+            find_port "$ip" "$preferred_port" || {
+                echo "  No working TCP port found for $ip."
+                return 1
+            }
+        fi
+    elif ! find_port "$ip"; then
         echo "  No working TCP port found for $ip."
         return 1
     fi
@@ -481,6 +489,46 @@ connect_server() {
     fi
     echo "  VPN public IP: $pub"
     return 0
+}
+
+vpn_healthy() {
+    local status route
+    status=$($VPNCMD localhost /client /cmd:AccountStatusGet vpngate 2>/dev/null | grep "Session Status")
+    echo "$status" | grep -q "Completed\|Session Established" || return 1
+
+    route=$(ip -4 route get 1.1.1.1 2>/dev/null | head -1)
+    [[ "$route" == *"dev $VPN_IF"* ]] || return 1
+    curl -4 -fsS --interface "$VPN_IF" --max-time 8 https://ifconfig.me >/dev/null 2>&1
+}
+
+monitor_connection() {
+    local ip=$1 country=$2 port=$3 retry_delay=5
+    trap 'echo; echo "Stopping monitor and disconnecting."; cleanup; exit 0' INT TERM
+
+    echo "Monitoring $ip:$port. Press Ctrl+C to disconnect and exit."
+    while true; do
+        sleep 10
+        if vpn_healthy; then
+            continue
+        fi
+
+        echo "VPN connection or routed internet was lost."
+        cleanup
+        while true; do
+            echo "  Reconnecting to $ip in ${retry_delay}s..."
+            sleep "$retry_delay"
+            if connect_server "$ip" "$port"; then
+                port=$CONNECTED_PORT
+                retry_delay=5
+                echo "  Reconnected to $ip:$port ($country)."
+                break
+            fi
+            echo "  Reconnection failed; cleaning up before retry."
+            cleanup
+            retry_delay=$((retry_delay * 2))
+            [ "$retry_delay" -gt 60 ] && retry_delay=60
+        done
+    done
 }
 
 # ---------------------------------------------------------------------------
@@ -560,5 +608,5 @@ while true; do
     report_net
     echo ""
     echo "Connected. VPN IP: $DHCP_IP/$DHCP_PREFIX | Port: $CONNECTED_PORT | LAN ($LAN_NET) via $LAN_IF"
-    exit 0
+    monitor_connection "$ip" "$country" "$CONNECTED_PORT"
 done
