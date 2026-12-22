@@ -11,7 +11,6 @@ PAGE_SIZE=20
 SORT_MODE="uptime"
 STANDARD_PORTS=(443 992 1194 5555)
 CACHE="/tmp/vpngate-servers.csv"
-VPN_LOCAL_IP="10.10.10.2/24"
 
 if [ "$(id -u)" -ne 0 ]; then
     echo "Please run as root (sudo)."
@@ -62,7 +61,7 @@ ensure_daemon() {
 }
 
 detect_lan() {
-    local def resolv=/etc/resolv.conf
+    local def
     def=$(ip route show default | head -1)
     LAN_IF=$(awk '{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1)}' <<< "$def")
     GATEWAY=$(awk '{for(i=1;i<=NF;i++) if($i=="via") print $(i+1)}' <<< "$def")
@@ -71,8 +70,6 @@ detect_lan() {
         return 1
     fi
     LAN_NET=$(ip route show dev "$LAN_IF" proto kernel scope link | head -1 | awk '{print $1}')
-    [ -f /run/systemd/resolve/resolv.conf ] && resolv=/run/systemd/resolve/resolv.conf
-    DNS_SERVERS=$(awk '/^nameserver/ && $2 !~ /^127\./ {print $2}' "$resolv")
 }
 
 cleanup() {
@@ -240,6 +237,85 @@ probe_ports() {
     done
 }
 
+# Sets DHCP_IP, DHCP_PREFIX and optional DHCP_ROUTER using the server's lease.
+request_dhcp() {
+    local dhcp_dir lease_file lease_data mask
+    dhcp_dir=$(mktemp -d) || return 1
+    lease_file="$dhcp_dir/leases"
+
+    echo "  Requesting an IPv4 lease from the VPN server..."
+    if ! timeout 30 dhclient -4 -1 -v -sf /bin/true -lf "$lease_file" \
+        -pf "$dhcp_dir/pid" "$VPN_IF"; then
+        echo "    DHCP request failed or timed out."
+        rm -f "$lease_file" "$dhcp_dir/pid"
+        rmdir "$dhcp_dir"
+        return 1
+    fi
+
+    lease_data=$(awk '
+        /^[[:space:]]*lease[[:space:]]*\{/ { in_lease=1; next }
+        in_lease && /^[[:space:]]*\}/ { in_lease=0; next }
+        in_lease && $1=="fixed-address" {
+            gsub(/[;[:space:]]/, "", $2)
+            address=$2
+        }
+        in_lease && $1=="option" && $2=="subnet-mask" {
+            gsub(/[;[:space:]]/, "", $3)
+            mask=$3
+        }
+        in_lease && $1=="option" && $2=="routers" {
+            router=$3
+            sub(/,$/, "", router)
+            gsub(/;/, "", router)
+        }
+        END { if (address != "" && mask != "") print address, mask, router }
+    ' "$lease_file")
+    rm -f "$lease_file" "$dhcp_dir/pid"
+    rmdir "$dhcp_dir"
+
+    read -r DHCP_IP mask DHCP_ROUTER <<< "$lease_data"
+    if [ -z "$DHCP_IP" ] || [ -z "$mask" ]; then
+        echo "    DHCP completed without an IPv4 address and subnet mask."
+        return 1
+    fi
+    if ! [[ "$mask" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+        echo "    DHCP returned an invalid subnet mask: $mask"
+        return 1
+    fi
+
+    local octet bit prefix=0 zero_seen=0
+    local -a octets
+    IFS=. read -r -a octets <<< "$mask"
+    for octet in "${octets[@]}"; do
+        if (( 10#$octet > 255 )); then
+            echo "    DHCP returned an invalid subnet mask: $mask"
+            return 1
+        fi
+        for ((bit=7; bit>=0; bit--)); do
+            if (( (10#$octet & (1 << bit)) != 0 )); then
+                if (( zero_seen )); then
+                    echo "    DHCP returned a non-contiguous subnet mask: $mask"
+                    return 1
+                fi
+                ((prefix+=1))
+            else
+                zero_seen=1
+            fi
+        done
+    done
+    if (( prefix == 0 )); then
+        echo "    DHCP returned an unusable /0 subnet mask."
+        return 1
+    fi
+    DHCP_PREFIX=$prefix
+
+    if ! ip -4 addr add "$DHCP_IP/$DHCP_PREFIX" dev "$VPN_IF"; then
+        echo "    Could not apply DHCP address $DHCP_IP/$DHCP_PREFIX."
+        return 1
+    fi
+    echo "    DHCP lease: $DHCP_IP/$DHCP_PREFIX${DHCP_ROUTER:+, gateway $DHCP_ROUTER}"
+}
+
 # Brings up the session on one TCP port; returns 0 only if frames flow
 try_port() {
     local ip=$1 port=$2 status i rx1 tx1 rx2 tx2
@@ -270,12 +346,12 @@ try_port() {
     fi
 
     ip addr flush dev "$VPN_IF" 2>/dev/null
-    ip addr add "$VPN_LOCAL_IP" dev "$VPN_IF" || return 1
-    rx1=$(cat /sys/class/net/$VPN_IF/statistics/rx_packets)
-    tx1=$(cat /sys/class/net/$VPN_IF/statistics/tx_packets)
+    rx1=$(cat "/sys/class/net/$VPN_IF/statistics/rx_packets" 2>/dev/null) || return 1
+    tx1=$(cat "/sys/class/net/$VPN_IF/statistics/tx_packets" 2>/dev/null) || return 1
+    request_dhcp || return 1
     sleep 2
-    rx2=$(cat /sys/class/net/$VPN_IF/statistics/rx_packets)
-    tx2=$(cat /sys/class/net/$VPN_IF/statistics/tx_packets)
+    rx2=$(cat "/sys/class/net/$VPN_IF/statistics/rx_packets")
+    tx2=$(cat "/sys/class/net/$VPN_IF/statistics/tx_packets")
     if [ "$rx2" -le "$rx1" ] && [ "$tx2" -le "$tx1" ]; then
         echo "    No frames flowing on port $port."
         return 1
@@ -343,7 +419,7 @@ find_port() {
 }
 
 connect_server() {
-    local ip=$1 pub="" ok=false i
+    local ip=$1 pub="" ok=false i vpn_net route
 
     detect_lan || return 1
     ip link set "$VPN_IF" up 2>/dev/null
@@ -361,25 +437,39 @@ connect_server() {
     local via=${GATEWAY:+via $GATEWAY}
     ip route replace "$ip/32" $via dev "$LAN_IF" table $TABLE
     [ -n "$LAN_NET" ] && ip route replace "$LAN_NET" dev "$LAN_IF" table $TABLE
-    for ns in $DNS_SERVERS; do
-        ip route replace "$ns/32" $via dev "$LAN_IF" table $TABLE
-    done
-    ip route replace default dev "$VPN_IF" table $TABLE
-    ip rule add from all lookup $TABLE priority 100 2>/dev/null
+    vpn_net=$(ip -4 route show dev "$VPN_IF" scope link | head -1 | awk '{print $1}')
+    if [ -z "$vpn_net" ]; then
+        echo "  FAIL: Could not determine the VPN subnet from its DHCP address."
+        return 1
+    fi
+    ip route replace "$vpn_net" dev "$VPN_IF" src "$DHCP_IP" table $TABLE || return 1
+    if [ -n "$DHCP_ROUTER" ]; then
+        ip route replace default via "$DHCP_ROUTER" dev "$VPN_IF" table $TABLE || return 1
+    else
+        ip route replace default dev "$VPN_IF" table $TABLE || return 1
+    fi
+    ip rule add from all lookup $TABLE priority 100 2>/dev/null || \
+        ip rule show | grep -Eq "^100:.*lookup $TABLE([[:space:]]|$)" || return 1
 
     echo "  Verifying internet through VPN..."
     for i in $(seq 1 10); do
-        pub=$(curl -s --max-time 3 https://ifconfig.me 2>/dev/null)
-        if [ -n "$pub" ] && [ "$pub" = "$ip" ]; then
+        route=$(ip -4 route get 1.1.1.1 2>/dev/null | head -1)
+        if [[ "$route" == *"dev $VPN_IF"* ]]; then
+            pub=$(curl -4 -fsS --interface "$VPN_IF" --max-time 5 https://ifconfig.me 2>/dev/null)
+        else
+            pub=""
+        fi
+        if [ -n "$pub" ]; then
             ok=true
             break
         fi
         sleep 1
     done
     if [ "$ok" = false ]; then
-        echo "  FAIL: Public IP is ${pub:-none}, expected $ip."
+        echo "  FAIL: Could not verify internet traffic through $VPN_IF."
         return 1
     fi
+    echo "  VPN public IP: $pub"
     return 0
 }
 
@@ -459,6 +549,6 @@ while true; do
     echo "=== Quick Test ==="
     report_net
     echo ""
-    echo "Connected. VPN IP: $VPN_LOCAL_IP | Port: $CONNECTED_PORT | LAN ($LAN_NET) via $LAN_IF"
+    echo "Connected. VPN IP: $DHCP_IP/$DHCP_PREFIX | Port: $CONNECTED_PORT | LAN ($LAN_NET) via $LAN_IF"
     exit 0
 done
