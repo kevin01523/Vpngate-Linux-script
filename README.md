@@ -177,3 +177,7 @@ For `vpnselect-nm.sh`, the script checks that the system route uses `vpn_vpn` an
 VPNGate servers are public, independently operated VPN endpoints. Traffic sent through a public VPN server can be observed or logged by its operator. Use this script only where permitted and for services that support the security and privacy needs of your use case.
 
 This script changes system routing and firewall state and should be reviewed before use.
+
+## License
+
+This project is licensed under the GNU Affero General Public License v3.0 (AGPL-3.0). See [LICENSE](LICENSE) for the full text.
